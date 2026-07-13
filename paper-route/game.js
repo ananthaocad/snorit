@@ -35,29 +35,21 @@ const PATH = [
 const CORRIDOR_HALF = 3.4;
 const BAG_MAX = 5;
 
-// arc-length parameterization of PATH, used to drive the character along
-// the corridor without a camera/facing feedback loop (see updatePlayer)
-const pathSegs = [];
-let PATH_TOTAL_LEN = 0;
-{
-  let cum = 0;
-  for (let i = 0; i < PATH.length - 1; i++) {
-    const a = PATH[i], b = PATH[i + 1];
-    const dx = b.x - a.x, dz = b.z - a.z;
-    const len = Math.hypot(dx, dz);
-    pathSegs.push({ a, b, dir: { x: dx / len, z: dz / len }, start: cum, len });
-    cum += len;
-  }
-  PATH_TOTAL_LEN = cum;
-}
+// smooth curve through PATH (arc-length sampled), used to drive both the
+// character and the road/building placement so corners are continuous
+// curves rather than sharp polyline joins with a position discontinuity
+const routeCurve = new THREE.CatmullRomCurve3(
+  PATH.map(p => new THREE.Vector3(p.x, 0, p.z)), false, 'catmullrom', 0.4
+);
+routeCurve.arcLengthDivisions = 300;
+const PATH_TOTAL_LEN = routeCurve.getLength();
 function samplePath(t) {
-  t = Math.max(0, Math.min(PATH_TOTAL_LEN, t));
-  let seg = pathSegs[pathSegs.length - 1];
-  for (const s of pathSegs) { if (t >= s.start && t <= s.start + s.len) { seg = s; break; } }
-  const localT = seg.len > 0 ? (t - seg.start) / seg.len : 0;
-  const x = seg.a.x + (seg.b.x - seg.a.x) * localT;
-  const z = seg.a.z + (seg.b.z - seg.a.z) * localT;
-  return { pos: new THREE.Vector3(x, 0, z), tangent: new THREE.Vector3(seg.dir.x, 0, seg.dir.z) };
+  const u = Math.max(0, Math.min(1, t / PATH_TOTAL_LEN));
+  const pos = routeCurve.getPointAt(u);
+  const tangent = routeCurve.getTangentAt(u);
+  tangent.y = 0;
+  if (tangent.lengthSq() > 0.0001) tangent.normalize();
+  return { pos, tangent };
 }
 
 // ============================================================
@@ -181,7 +173,7 @@ scene.add(world);
 
 {
   const ground = new THREE.Mesh(
-    new THREE.PlaneGeometry(220, 220),
+    new THREE.PlaneGeometry(260, 260),
     toonMat(0xdfe6d4)
   );
   ground.rotation.x = -Math.PI / 2;
@@ -190,29 +182,36 @@ scene.add(world);
   world.add(ground);
 }
 
-function segDir(a, b) {
-  const dx = b.x - a.x, dz = b.z - a.z;
-  const len = Math.hypot(dx, dz);
-  return { x: dx / len, z: dz / len, len };
+// builds a flat triangle-strip mesh of constant half-width that follows the
+// route curve, so the road surface stays continuous through corners
+function buildRibbon(halfWidth, y, step = 1.5) {
+  const n = Math.max(2, Math.ceil(PATH_TOTAL_LEN / step));
+  const positions = [];
+  for (let i = 0; i <= n; i++) {
+    const u = i / n;
+    const p = routeCurve.getPointAt(u);
+    const tan = routeCurve.getTangentAt(u); tan.y = 0; tan.normalize();
+    const perp = new THREE.Vector3(-tan.z, 0, tan.x);
+    positions.push(p.x + perp.x * halfWidth, y, p.z + perp.z * halfWidth);
+    positions.push(p.x - perp.x * halfWidth, y, p.z - perp.z * halfWidth);
+  }
+  const idx = [];
+  for (let i = 0; i < n; i++) {
+    const a = i * 2, b = i * 2 + 1, c = (i + 1) * 2, d = (i + 1) * 2 + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
 }
 
-for (let i = 0; i < PATH.length - 1; i++) {
-  const a = PATH[i], b = PATH[i + 1];
-  const { x: dx, z: dz, len } = segDir(a, b);
-  const midx = (a.x + b.x) / 2, midz = (a.z + b.z) / 2;
-  const angle = Math.atan2(dx, dz);
-  const road = new THREE.Mesh(new THREE.PlaneGeometry(CORRIDOR_HALF * 2 + 1.5, len + 4), toonMat(ROAD_COLOR, false));
-  road.rotation.x = -Math.PI / 2;
-  road.rotation.z = -angle;
-  road.position.set(midx, 0, midz);
-  road.receiveShadow = true;
-  world.add(road);
-  const stripe = new THREE.Mesh(new THREE.PlaneGeometry(0.35, len + 4), new THREE.MeshBasicMaterial({ color: PATH_STRIPE, fog: true }));
-  stripe.rotation.x = -Math.PI / 2;
-  stripe.rotation.z = -angle;
-  stripe.position.set(midx, 0.01, midz);
-  world.add(stripe);
-}
+const road = new THREE.Mesh(buildRibbon(CORRIDOR_HALF + 0.75, 0), toonMat(ROAD_COLOR));
+road.receiveShadow = true;
+world.add(road);
+const stripe = new THREE.Mesh(buildRibbon(0.17, 0.01), new THREE.MeshBasicMaterial({ color: PATH_STRIPE, fog: true }));
+world.add(stripe);
 
 // ============================================================
 // props
@@ -290,37 +289,36 @@ function paperStackOnBack(count) {
   return g;
 }
 
-// buildings flanking each path segment
+// buildings + street furniture sampled along the route curve, so placement
+// stays consistent with the actual (curved) road surface through corners
 const buildingRand = (() => { let s = 42; return () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return (s / 0x7fffffff); }; })();
-for (let i = 0; i < PATH.length - 1; i++) {
-  const a = PATH[i], b = PATH[i + 1];
-  const { x: dx, z: dz, len } = segDir(a, b);
-  const px = -dz, pz = dx; // perpendicular
-  const steps = Math.max(1, Math.round(len / 7));
-  for (let s = 0; s < steps; s++) {
-    const t = (s + 0.5) / steps;
-    const cx = a.x + (b.x - a.x) * t, cz = a.z + (b.z - a.z) * t;
-    for (const side of [-1, 1]) {
-      if (buildingRand() < 0.18) continue; // occasional gap
-      const offset = CORRIDOR_HALF + 1.6 + buildingRand() * 1.2;
-      const bx = cx + px * offset * side, bz = cz + pz * offset * side;
-      const h = 3 + buildingRand() * 3.4;
-      const w = 3.2 + buildingRand() * 1.6;
-      const d = 3.2 + buildingRand() * 1.6;
-      const color = BUILDING_COLORS[Math.floor(buildingRand() * BUILDING_COLORS.length)];
-      const bld = box(w, h, d, color, false);
-      bld.position.set(bx, h / 2, bz);
-      bld.rotation.y = Math.atan2(dx, dz) + (buildingRand() - 0.5) * 0.15;
-      world.add(bld);
-      const roof = box(w * 1.06, 0.35, d * 1.06, 0x555049, false);
-      roof.position.set(bx, h + 0.17, bz);
-      roof.rotation.y = bld.rotation.y;
-      world.add(roof);
-    }
+const BUILDING_STEP = 7;
+const buildingSteps = Math.max(1, Math.round(PATH_TOTAL_LEN / BUILDING_STEP));
+for (let s = 0; s < buildingSteps; s++) {
+  const u = (s + 0.5) / buildingSteps;
+  const center = routeCurve.getPointAt(u);
+  const tan = routeCurve.getTangentAt(u); tan.y = 0; tan.normalize();
+  const perp = new THREE.Vector3(-tan.z, 0, tan.x);
+  const yaw = Math.atan2(tan.x, tan.z);
+  for (const side of [-1, 1]) {
+    if (buildingRand() < 0.18) continue; // occasional gap
+    const offset = CORRIDOR_HALF + 1.6 + buildingRand() * 1.2;
+    const bx = center.x + perp.x * offset * side, bz = center.z + perp.z * offset * side;
+    const h = 3 + buildingRand() * 3.4;
+    const w = 3.2 + buildingRand() * 1.6;
+    const d = 3.2 + buildingRand() * 1.6;
+    const color = BUILDING_COLORS[Math.floor(buildingRand() * BUILDING_COLORS.length)];
+    const bld = box(w, h, d, color, false);
+    bld.position.set(bx, h / 2, bz);
+    bld.rotation.y = yaw + (buildingRand() - 0.5) * 0.15;
+    world.add(bld);
+    const roof = box(w * 1.06, 0.35, d * 1.06, 0x555049, false);
+    roof.position.set(bx, h + 0.17, bz);
+    roof.rotation.y = bld.rotation.y;
+    world.add(roof);
   }
-  // street furniture near the segment midpoint
-  if (i % 2 === 0) tree(a.x + px * (CORRIDOR_HALF - 0.4), a.z + pz * (CORRIDOR_HALF - 0.4) - len * 0.3);
-  if (i % 3 === 1) pole(a.x - px * (CORRIDOR_HALF - 0.3), a.z - pz * (CORRIDOR_HALF - 0.3) - len * 0.5);
+  if (s % 3 === 0) tree(center.x + perp.x * (CORRIDOR_HALF + 0.6), center.z + perp.z * (CORRIDOR_HALF + 0.6));
+  if (s % 4 === 2) pole(center.x - perp.x * (CORRIDOR_HALF + 0.2), center.z - perp.z * (CORRIDOR_HALF + 0.2));
 }
 
 depotStack(-1.3, -1.6);
@@ -495,8 +493,10 @@ const camPos = new THREE.Vector3(0, 3.4, 6.2);
 const camLook = new THREE.Vector3(0, 1.4, 0);
 camera.position.copy(camPos);
 
-const MOVE_SPEED = 3.4;
+const FORWARD_SPEED = 6.5;
+const LATERAL_SPEED = 5.5;
 let walkT = 0;
+let lean = 0;
 let bag = BAG_MAX, delivered = 0;
 let toastTimer = 0;
 
@@ -527,9 +527,9 @@ function updatePlayer(dt) {
   const mvy = rawMag > 1 ? iy / rawMag : iy;
 
   if (mag > 0.05) {
-    pathT = Math.max(0, Math.min(PATH_TOTAL_LEN, pathT + MOVE_SPEED * mvy * dt));
-    lateral = Math.max(-(CORRIDOR_HALF - 0.4), Math.min(CORRIDOR_HALF - 0.4, lateral + MOVE_SPEED * mvx * dt));
-    walkT += dt * (4 + mag * 4);
+    pathT = Math.max(0, Math.min(PATH_TOTAL_LEN, pathT + FORWARD_SPEED * mvy * dt));
+    lateral = Math.max(-(CORRIDOR_HALF - 0.4), Math.min(CORRIDOR_HALF - 0.4, lateral + LATERAL_SPEED * mvx * dt));
+    walkT += dt * (5 + mag * 5);
   } else {
     walkT += dt * 1.2;
   }
@@ -538,13 +538,21 @@ function updatePlayer(dt) {
   const perp = new THREE.Vector3(-sample.tangent.z, 0, sample.tangent.x);
   player.position.copy(sample.pos).addScaledVector(perp, lateral);
 
+  const prevYaw = Math.atan2(facing.x, facing.z);
   if (mag > 0.05) {
-    facing.lerp(sample.tangent, 1 - Math.pow(0.0005, dt));
+    facing.lerp(sample.tangent, 1 - Math.pow(0.00003, dt));
     if (facing.lengthSq() > 0.0001) facing.normalize();
   }
-
   const yaw = Math.atan2(facing.x, facing.z);
   player.rotation.y = yaw;
+
+  let yawDelta = yaw - prevYaw;
+  if (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+  if (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+  const turnRate = dt > 0 ? yawDelta / dt : 0;
+  const targetLean = Math.max(-0.5, Math.min(0.5, turnRate * 0.09));
+  lean += (targetLean - lean) * Math.min(1, dt * 6);
+  bodyPivot.rotation.z = lean;
 
   const swing = mag > 0.05 ? Math.sin(walkT) * 0.62 * mag : Math.sin(walkT) * 0.05;
   legL.rotation.x = swing;
@@ -579,8 +587,8 @@ function updateCamera(dt) {
   const desiredPos = player.position.clone().add(back).add(new THREE.Vector3(0, 3.1, 0));
   const desiredLook = player.position.clone().add(facing.clone().multiplyScalar(3)).add(new THREE.Vector3(0, 1.3, 0));
 
-  camPos.lerp(desiredPos, 1 - Math.pow(0.0008, dt));
-  camLook.lerp(desiredLook, 1 - Math.pow(0.0008, dt));
+  camPos.lerp(desiredPos, 1 - Math.pow(0.0003, dt));
+  camLook.lerp(desiredLook, 1 - Math.pow(0.0003, dt));
   camera.position.copy(camPos);
   camera.lookAt(camLook);
 
