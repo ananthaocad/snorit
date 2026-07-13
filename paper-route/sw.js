@@ -2,7 +2,10 @@ const CACHE = "paper-route-v1";
 const ASSETS = [
   "./",
   "./index.html",
+  "./game.js",
   "./manifest.json",
+  "./vendor/three.module.min.js",
+  "./vendor/three.core.min.js",
   "./icons/icon-192.png",
   "./icons/icon-512.png"
 ];
