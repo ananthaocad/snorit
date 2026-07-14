@@ -85,7 +85,6 @@ function blobShadow(radius, opacity = 0.28) {
 // ============================================================
 function buildCharacter() {
   const root = new THREE.Group(); // logical position (ground level, no bob)
-  root.add(blobShadow(0.62));
 
   const rig = new THREE.Group(); // visual rig (bob / squash)
   root.add(rig);
